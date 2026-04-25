@@ -11,6 +11,8 @@ from tqdm import tqdm
 from yolo11_improved import YOLO11Improved
 from yolo11_improved.utils import get_config, save_config, create_dummy_dataset
 from yolo11_improved.utils.data import DummyDetectionDataset
+from yolo11_improved.loss import YOLOLoss
+from yolo11_improved.metrics import DetectorEvaluator
 
 
 def parse_args():
@@ -30,6 +32,8 @@ def parse_args():
     parser.add_argument('--output_dir', type=str, default='runs/train', help='Output directory')
     parser.add_argument('--seed', type=int, default=42, help='Random seed')
     parser.add_argument('--num_samples', type=int, default=100, help='Number of dummy samples')
+    parser.add_argument('--reg_max', type=int, default=16, help='Distribution focal loss max')
+    parser.add_argument('--strides', type=int, nargs='+', default=[8, 16, 32], help='Strides for each detection scale')
     
     return parser.parse_args()
 
@@ -43,9 +47,12 @@ def set_seed(seed):
     np.random.seed(seed)
 
 
-def train_one_epoch(model, dataloader, optimizer, device, epoch, num_epochs):
+def train_one_epoch(model, dataloader, optimizer, criterion, device, epoch, num_epochs):
     model.train()
     total_loss = 0.0
+    total_box_loss = 0.0
+    total_dfl_loss = 0.0
+    total_cls_loss = 0.0
     num_batches = len(dataloader)
     
     pbar = tqdm(enumerate(dataloader), total=num_batches, desc=f'Epoch {epoch+1}/{num_epochs}')
@@ -58,59 +65,100 @@ def train_one_epoch(model, dataloader, optimizer, device, epoch, num_epochs):
         
         outputs = model(images)
         
-        # Simple loss calculation for demonstration
-        # In real training, you would use YOLO-specific loss
-        loss = torch.tensor(0.0, device=device, requires_grad=True)
-        for output in outputs:
-            loss = loss + output.mean()
+        loss_dict = criterion(outputs, targets, device=device)
         
-        loss = loss * 0.001
-        loss.backward()
+        total_loss_val = loss_dict['total_loss']
+        box_loss_val = loss_dict['box_loss']
+        dfl_loss_val = loss_dict['dfl_loss']
+        cls_loss_val = loss_dict['cls_loss']
+        
+        total_loss_val.backward()
+        
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=10.0)
+        
         optimizer.step()
         
-        total_loss += loss.item()
+        total_loss += total_loss_val.item()
+        total_box_loss += box_loss_val.item()
+        total_dfl_loss += dfl_loss_val.item()
+        total_cls_loss += cls_loss_val.item()
         
-        pbar.set_postfix({'loss': f'{loss.item():.4f}'})
+        pbar.set_postfix({
+            'total': f'{total_loss_val.item():.4f}',
+            'box': f'{box_loss_val.item():.4f}',
+            'dfl': f'{dfl_loss_val.item():.4f}',
+            'cls': f'{cls_loss_val.item():.4f}'
+        })
         
-    return total_loss / num_batches
+    return {
+        'total_loss': total_loss / num_batches,
+        'box_loss': total_box_loss / num_batches,
+        'dfl_loss': total_dfl_loss / num_batches,
+        'cls_loss': total_cls_loss / num_batches
+    }
 
 
-def validate(model, dataloader, device):
+def validate(model, dataloader, criterion, evaluator, device, num_classes, img_size=640):
     model.eval()
     total_loss = 0.0
+    total_box_loss = 0.0
+    total_dfl_loss = 0.0
+    total_cls_loss = 0.0
     num_batches = len(dataloader)
     
+    evaluator.reset()
+    
     with torch.no_grad():
-        for images, targets in dataloader:
+        for images, targets in tqdm(dataloader, desc='Validating', leave=False):
             images = images.to(device)
             targets = targets.to(device)
             
             outputs = model(images)
             
-            loss = torch.tensor(0.0, device=device)
-            for output in outputs:
-                loss = loss + output.mean()
-            loss = loss * 0.001
+            loss_dict = criterion(outputs, targets, device=device)
             
-            total_loss += loss.item()
+            total_loss += loss_dict['total_loss'].item()
+            total_box_loss += loss_dict['box_loss'].item()
+            total_dfl_loss += loss_dict['dfl_loss'].item()
+            total_cls_loss += loss_dict['cls_loss'].item()
             
-    return total_loss / num_batches
+            original_targets = []
+            for batch_idx in range(targets.shape[0]):
+                batch_targets = targets[batch_idx]
+                valid_mask = batch_targets[:, 0] >= 0
+                valid_targets = batch_targets[valid_mask].clone()
+                
+                valid_targets[:, 1] = valid_targets[:, 1] * img_size
+                valid_targets[:, 2] = valid_targets[:, 2] * img_size
+                valid_targets[:, 3] = valid_targets[:, 3] * img_size
+                valid_targets[:, 4] = valid_targets[:, 4] * img_size
+                
+                original_targets.append(valid_targets)
+            
+            evaluator.update(outputs, original_targets, device=device)
+    
+    metrics = evaluator.compute()
+    
+    return {
+        'total_loss': total_loss / num_batches,
+        'box_loss': total_box_loss / num_batches,
+        'dfl_loss': total_dfl_loss / num_batches,
+        'cls_loss': total_cls_loss / num_batches,
+        'map_50': metrics['map_50'],
+        'map': metrics['map']
+    }
 
 
 def main():
     args = parse_args()
     
-    # Set random seed
     set_seed(args.seed)
     
-    # Create output directory
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    # Get configuration
     config = get_config(args.config)
     
-    # Override config with command line arguments
     config.model.num_classes = args.num_classes
     config.model.depth = args.depth
     config.model.width = args.width
@@ -124,12 +172,11 @@ def main():
     config.output_dir = args.output_dir
     config.seed = args.seed
     
-    # Save configuration
     save_config(config, output_dir / 'config.yaml')
     
-    print("=" * 50)
+    print("=" * 60)
     print("YOLO11 Improved Training Configuration")
-    print("=" * 50)
+    print("=" * 60)
     print(f"Device: {args.device}")
     print(f"Number of classes: {args.num_classes}")
     print(f"Model depth: {args.depth}")
@@ -140,9 +187,8 @@ def main():
     print(f"Batch size: {args.batch_size}")
     print(f"Learning rate: {args.lr}")
     print(f"Image size: {args.img_size}")
-    print("=" * 50)
+    print("=" * 60)
     
-    # Create model
     print("\nCreating model...")
     model = YOLO11Improved(
         num_classes=args.num_classes,
@@ -159,10 +205,26 @@ def main():
     print(f"Trainable parameters: {model_info['trainable_params']:,}")
     print(f"Model size: {model_info['model_size_mb']:.2f} MB")
     
-    # Move model to device
     model = model.to(args.device)
     
-    # Create dummy dataset
+    print(f"\nCreating loss function...")
+    criterion = YOLOLoss(
+        nc=args.num_classes,
+        reg_max=args.reg_max,
+        strides=tuple(args.strides)
+    )
+    print("Loss function created successfully!")
+    
+    print(f"\nCreating evaluator (mAP metric)...")
+    evaluator = DetectorEvaluator(
+        nc=args.num_classes,
+        reg_max=args.reg_max,
+        strides=tuple(args.strides),
+        conf_thres=0.001,
+        iou_thres=0.6
+    )
+    print("Evaluator created successfully!")
+    
     print(f"\nCreating dummy dataset with {args.num_samples} samples...")
     dataset_path = create_dummy_dataset(
         output_dir='data/dummy',
@@ -174,7 +236,6 @@ def main():
     )
     print(f"Dataset created at: {dataset_path}")
     
-    # Create dataloaders
     print("\nCreating dataloaders...")
     train_dataset = DummyDetectionDataset(
         num_samples=args.num_samples,
@@ -204,73 +265,99 @@ def main():
         pin_memory=True
     )
     
-    # Create optimizer
     optimizer = torch.optim.AdamW(
         model.parameters(),
         lr=args.lr,
         weight_decay=1e-4
     )
     
-    # Create learning rate scheduler
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer,
         T_max=args.epochs,
         eta_min=1e-6
     )
     
-    # Training loop
     print("\nStarting training...")
-    print("-" * 50)
+    print("-" * 60)
     
-    best_val_loss = float('inf')
+    best_map = 0.0
+    best_loss = float('inf')
+    
+    log_file = output_dir / 'training_log.txt'
+    
+    with open(log_file, 'w') as f:
+        f.write("Epoch,Train_Loss,Train_Box,Train_DFL,Train_Cls,Val_Loss,Val_Box,Val_DFL,Val_Cls,mAP@0.5,mAP@0.5:0.95,LR\n")
     
     for epoch in range(args.epochs):
-        # Train
-        train_loss = train_one_epoch(model, train_loader, optimizer, args.device, epoch, args.epochs)
+        train_metrics = train_one_epoch(
+            model, train_loader, optimizer, criterion, args.device, epoch, args.epochs
+        )
         
-        # Validate
-        val_loss = validate(model, val_loader, args.device)
+        val_metrics = validate(
+            model, val_loader, criterion, evaluator, args.device, args.num_classes, args.img_size
+        )
         
-        # Update scheduler
         scheduler.step()
         
-        # Print epoch summary
         print(f"\nEpoch {epoch+1}/{args.epochs} Summary:")
-        print(f"  Train Loss: {train_loss:.6f}")
-        print(f"  Val Loss:   {val_loss:.6f}")
+        print(f"  Train Total Loss: {train_metrics['total_loss']:.4f}")
+        print(f"    Box: {train_metrics['box_loss']:.4f}, DFL: {train_metrics['dfl_loss']:.4f}, Cls: {train_metrics['cls_loss']:.4f}")
+        print(f"  Val Total Loss: {val_metrics['total_loss']:.4f}")
+        print(f"    Box: {val_metrics['box_loss']:.4f}, DFL: {val_metrics['dfl_loss']:.4f}, Cls: {val_metrics['cls_loss']:.4f}")
+        print(f"  mAP@0.5: {val_metrics['map_50']:.4f}")
+        print(f"  mAP@0.5:0.95: {val_metrics['map']:.4f}")
         print(f"  Learning Rate: {optimizer.param_groups[0]['lr']:.2e}")
         
-        # Save best model
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
+        with open(log_file, 'a') as f:
+            f.write(f"{epoch+1},{train_metrics['total_loss']:.6f},{train_metrics['box_loss']:.6f},{train_metrics['dfl_loss']:.6f},{train_metrics['cls_loss']:.6f},{val_metrics['total_loss']:.6f},{val_metrics['box_loss']:.6f},{val_metrics['dfl_loss']:.6f},{val_metrics['cls_loss']:.6f},{val_metrics['map_50']:.6f},{val_metrics['map']:.6f},{optimizer.param_groups[0]['lr']:.2e}\n")
+        
+        if val_metrics['map'] > best_map:
+            best_map = val_metrics['map']
             torch.save({
                 'epoch': epoch + 1,
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': scheduler.state_dict(),
-                'train_loss': train_loss,
-                'val_loss': val_loss,
-                'config': config.__dict__
-            }, output_dir / 'best_model.pt')
-            print(f"  Saved best model (Val Loss: {best_val_loss:.6f})")
-            
-        # Save periodic model
+                'train_metrics': train_metrics,
+                'val_metrics': val_metrics,
+                'config': config.__dict__,
+                'args': vars(args)
+            }, output_dir / 'best_map_model.pt')
+            print(f"  Saved best mAP model (mAP@0.5:0.95: {best_map:.4f})")
+        
+        if val_metrics['total_loss'] < best_loss:
+            best_loss = val_metrics['total_loss']
+            torch.save({
+                'epoch': epoch + 1,
+                'model_state_dict': model.state_dict(),
+                'optimizer_state_dict': optimizer.state_dict(),
+                'scheduler_state_dict': scheduler.state_dict(),
+                'train_metrics': train_metrics,
+                'val_metrics': val_metrics,
+                'config': config.__dict__,
+                'args': vars(args)
+            }, output_dir / 'best_loss_model.pt')
+            print(f"  Saved best loss model (Val Loss: {best_loss:.4f})")
+        
         if (epoch + 1) % 10 == 0:
             torch.save({
                 'epoch': epoch + 1,
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'scheduler_state_dict': scheduler.state_dict(),
-                'train_loss': train_loss,
-                'val_loss': val_loss,
-                'config': config.__dict__
+                'train_metrics': train_metrics,
+                'val_metrics': val_metrics,
+                'config': config.__dict__,
+                'args': vars(args)
             }, output_dir / f'epoch_{epoch+1}.pt')
-            
-    print("\n" + "=" * 50)
+    
+    print("\n" + "=" * 60)
     print("Training completed!")
-    print(f"Best validation loss: {best_val_loss:.6f}")
+    print(f"Best mAP@0.5:0.95: {best_map:.6f}")
+    print(f"Best validation loss: {best_loss:.6f}")
     print(f"Models saved to: {output_dir}")
-    print("=" * 50)
+    print(f"Training log: {log_file}")
+    print("=" * 60)
 
 
 if __name__ == '__main__':
