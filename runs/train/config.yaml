@@ -1,0 +1,51 @@
+model:
+  num_classes: 3
+  in_channels: 3
+  depth: 0.33
+  width: 0.5
+  fusion_type: bifpn
+  attention_type: se
+  pretrained: false
+training:
+  epochs: 2
+  batch_size: 2
+  learning_rate: 0.001
+  weight_decay: 0.0001
+  img_size: 640
+  device: cpu
+  mixed_precision: true
+  gradient_clip_val: 10.0
+  warmup_epochs: 3
+  warmup_momentum: 0.8
+  warmup_bias_lr: 0.1
+  momentum: 0.937
+  patience: 50
+  save_period: 10
+data:
+  train_path: data/train
+  val_path: data/val
+  test_path: data/test
+  num_workers: 4
+  pin_memory: true
+  persistent_workers: true
+  img_size: 640
+  augment: true
+  mosaic: 1.0
+  mixup: 0.0
+  copy_paste: 0.0
+  degrees: 0.0
+  translate: 0.1
+  scale: 0.5
+  shear: 0.0
+  perspective: 0.0
+  flipud: 0.0
+  fliplr: 0.5
+  hsv_h: 0.015
+  hsv_s: 0.7
+  hsv_v: 0.4
+project_name: yolo11_improved
+experiment_name: default
+output_dir: runs/train
+seed: 42
+deterministic: false
+benchmark: false

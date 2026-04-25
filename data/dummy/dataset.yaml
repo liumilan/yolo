@@ -1,0 +1,7 @@
+path: /Users/liudewei/code/trae_cn/yolo/data/dummy
+train: train/images
+val: val/images
+test: test/images
+
+nc: 3
+names: ['class_0', 'class_1', 'class_2']
